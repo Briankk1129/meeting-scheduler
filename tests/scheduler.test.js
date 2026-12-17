@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import fs from 'node:fs';
 import {generateSchedule} from '../js/scheduler/core.js';
+import {toSave} from '../js/scheduler/adapter.js';
 import {parseSlotLabel} from '../js/excel/import.js';
 const old=fs.readFileSync(new URL('./fixtures/legacy.html',import.meta.url),'utf8');
 const helper=old.slice(old.indexOf('    function getAvailableSlots'),old.indexOf('    function renderStats'));
@@ -33,3 +34,39 @@ test('300 seeded cases agree with the original algorithm',()=>{
  }
 });
 test('legacy labels use explicit year or selected period year',()=>{assert.deepEqual(parseSlotLabel('9/7 19:00~19:30',2026),{meeting_date:'2026-09-07',start_time:'19:00',end_time:'19:30'});assert.throws(()=>parseSlotLabel('未知时间',2026));});
+
+test('overflow is opt-in and supplements a full slot using only selected times', () => {
+ const input = {
+  ...base(),
+  globalLimit: 3,
+  teachers: ['A', 'B', 'C', 'D', 'E'].map(id => teacher(id, ['s1'])),
+  slots: [{id:'s1', date:'2026-12-20'}, {id:'s2', date:'2026-12-21'}],
+ };
+ const normal = generateSchedule(input);
+ const overflow = generateSchedule({...input, overflowDailyLimit:4});
+ assert.deepEqual(normal.assignments, {s1:['A','B','C'], s2:[]});
+ assert.deepEqual(overflow.assignments, {s1:['A','B','C','D'], s2:[]});
+ assert.deepEqual(overflow.overflowTeacherIds, ['D']);
+ assert.deepEqual(overflow.unscheduled.map(x => x.teacherId), ['E']);
+ const saved = toSave(overflow, {fixed:[]});
+ assert.equal(saved.overflow_daily_limit, 4);
+ assert.deepEqual(saved.assignments.filter(x => x.is_overflow).map(x => x.teacher_id), ['D']);
+});
+
+test('overflow shares the date limit across slots and respects blocked and fixed assignments', () => {
+ const input = {
+  ...base(),
+  slots: ['s1','s2','zero','no-leader'].map(id => ({id, date:'2026-12-20'})),
+  teachers: [teacher('A',['s1']),teacher('B',['s2']),teacher('C',['s1']),
+   teacher('D',['zero']),teacher('E',['no-leader']),teacher('F',['s2'])],
+  leaders: [teacher('L', ['s1','s2','zero'])],
+  fixedAssignments: [{teacherId:'A',slotId:'s1'},{teacherId:'F',slotId:'s1'}],
+  globalLimit: 2,
+  slotLimits: {zero:0},
+  overflowDailyLimit: 3,
+ };
+ const result = generateSchedule(input);
+ assert.deepEqual(result.assignments, {s1:['A','C'],s2:['B'],zero:[],'no-leader':[]});
+ assert.deepEqual(result.overflowTeacherIds,['C']);
+ assert.deepEqual(result.unscheduled.map(x=>x.teacherId).sort(), ['D','E','F']);
+});

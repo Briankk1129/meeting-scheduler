@@ -1,4 +1,6 @@
 // Matching order and augmenting-path logic retained from the supplied index.html.
+import {matchWithinCapacity} from './daily-capacity.js';
+
 export const ALGORITHM_VERSION = 'legacy-matching-1.0';
 export function generateSchedule(input) {
  const state=structuredClone(input);
@@ -10,6 +12,17 @@ export function generateSchedule(input) {
  const fixedTeacherIds=()=>new Set(state.fixedAssignments.map(f=>f.teacherId));
  const excludedTeacherIds=()=>new Set(state.excludedTeacherIds);
  const getLimit=id=>Math.max(0,Math.floor(Number(state.slotLimits[id]??state.globalLimit)||0));
+ const overflowDailyLimit = Number.isInteger(state.overflowDailyLimit)
+   && state.overflowDailyLimit > state.globalLimit && state.overflowDailyLimit <= 100
+   ? state.overflowDailyLimit : null;
+ const dateOf = slot => slot.date ?? slot.id;
+ const dateCounts = new Map();
+ const dateCount = date => dateCounts.get(date) ?? 0;
+ const assign = (slot, teacherId) => {
+   assignments[slot.id].push(teacherId);
+   const date = dateOf(slot);
+   dateCounts.set(date, dateCount(date) + 1);
+ };
       const requiredLeaders = getRequiredLeaders();
       const missingLeaders = requiredLeaders.filter(item => !item.teacher).map(item => item.name);
       const schedulableSlotIds = new Set(getSchedulableSlots().map(slot => slot.id));
@@ -41,11 +54,11 @@ export function generateSchedule(input) {
           return;
         }
         const limit = getLimit(slot.id);
-        if (assignments[slot.id].length >= limit) {
+        if (assignments[slot.id].length >= limit || (overflowDailyLimit && dateCount(dateOf(slot)) >= state.globalLimit)) {
           fixedUnscheduled.push({ teacherId: teacher.id, name: teacher.name.trim(), reason: '指定时间人数上限已满' });
           return;
         }
-        assignments[slot.id].push(teacher.id);
+        assign(slot, teacher.id);
         fixedAssignedTeacherIds.add(teacher.id);
       });
 
@@ -61,6 +74,30 @@ export function generateSchedule(input) {
       const blockedByLeaders = state.teachers
         .filter(t => t.name.trim() && !t.isLeader && !excludedIds.has(t.id) && !fixedIds.has(t.id) && getAvailableSlots(t).length > 0)
         .filter(t => getAvailableSlots(t).every(slot => !schedulableSlotIds.has(slot.id)));
+      const teacherOrder = eligible
+        .slice()
+        .sort((a, b) => a.slots.length - b.slots.length || a.index - b.index);
+      const assignedTeacherIndexes = new Set();
+      const overflowTeacherIds = [];
+      if (overflowDailyLimit) {
+        const slotById = new Map(state.slots.map(slot => [slot.id, slot]));
+        const normalMatches = matchWithinCapacity(teacherOrder, state.slots,
+          slot => getLimit(slot.id) - assignments[slot.id].length,
+          date => state.globalLimit - dateCount(date));
+        for (const { teacher: item, slotId } of normalMatches) {
+          assign(slotById.get(slotId), item.teacher.id);
+          assignedTeacherIndexes.add(item.index);
+        }
+        const remaining = teacherOrder.filter(item => !assignedTeacherIndexes.has(item.index));
+        const overflowMatches = matchWithinCapacity(remaining, state.slots,
+          slot => getLimit(slot.id) > 0 ? overflowDailyLimit : 0,
+          date => overflowDailyLimit - dateCount(date));
+        for (const { teacher: item, slotId } of overflowMatches) {
+          assign(slotById.get(slotId), item.teacher.id);
+          assignedTeacherIndexes.add(item.index);
+          overflowTeacherIds.push(item.teacher.id);
+        }
+      } else {
       const seats = [];
       state.slots.forEach(slot => {
         if (!schedulableSlotIds.has(slot.id)) return;
@@ -70,9 +107,6 @@ export function generateSchedule(input) {
       });
 
       const slotOrder = new Map(state.slots.map((slot, idx) => [slot.id, idx]));
-      const teacherOrder = eligible
-        .slice()
-        .sort((a, b) => a.slots.length - b.slots.length || a.index - b.index);
       const teacherByIndex = new Map(eligible.map(item => [item.index, item]));
       const edges = new Map();
       eligible.forEach(item => {
@@ -103,11 +137,6 @@ export function generateSchedule(input) {
         tryAssign(item.index, new Array(seats.length).fill(false));
       });
 
-      const leaders = Object.fromEntries(state.slots.map(slot => [
-        slot.id,
-        schedulableSlotIds.has(slot.id) ? availableLeaderNamesForSlot(slot.id) : []
-      ]));
-      const assignedTeacherIndexes = new Set();
       matchSeatToTeacher.forEach((teacherIndex, seatIndex) => {
         if (teacherIndex === null) return;
         const item = teacherByIndex.get(teacherIndex);
@@ -116,6 +145,11 @@ export function generateSchedule(input) {
         assignments[slotId].push(item.teacher.id);
         assignedTeacherIndexes.add(teacherIndex);
       });
+      }
+      const leaders = Object.fromEntries(state.slots.map(slot => [
+        slot.id,
+        schedulableSlotIds.has(slot.id) ? availableLeaderNamesForSlot(slot.id) : []
+      ]));
 
       state.slots.forEach(slot => {
         assignments[slot.id].sort((a, b) => names.get(a).localeCompare(names.get(b), 'zh-Hans-CN'));
@@ -134,6 +168,8 @@ export function generateSchedule(input) {
 
       return {
         assignments,
+        overflowDailyLimit,
+        overflowTeacherIds,
         leaders,
         blockedSlots,
         unscheduled,

@@ -149,6 +149,7 @@ create function meeting_private.admin_command(p_action text,p_data jsonb) return
 declare
  pid uuid := nullif(p_data->>'period_id','')::uuid; tid uuid; sid uuid; lid uuid; rid uuid; slot_ids uuid[]; idx integer; rec jsonb; raw_token text;
  period public.meeting_periods; result jsonb := '{}'::jsonb; global_action boolean;
+ overflow_daily_limit integer; schedule_issues jsonb;
 begin
  if not meeting_private.is_admin() then raise exception '需要管理员权限' using errcode='42501'; end if;
  global_action := p_action in ('teacher_save','teacher_bulk','teacher_delete','leader_save');
@@ -338,6 +339,16 @@ begin
   if period.status not in ('closed','scheduled') then raise exception '请先关闭填写，再进行排期'; end if;
   if (p_data->>'algorithm_version') is distinct from 'legacy-matching-1.0' then raise exception '算法版本不支持'; end if;
   if jsonb_typeof(p_data->'assignments') is distinct from 'array' then raise exception '排期结果格式错误'; end if;
+  if p_data->>'overflow_daily_limit' is not null then
+   if jsonb_typeof(p_data->'overflow_daily_limit') is distinct from 'number'
+    or p_data->>'overflow_daily_limit' !~ '^[0-9]{1,3}$' then
+    raise exception '每日补排名额上限无效';
+   end if;
+   overflow_daily_limit := (p_data->>'overflow_daily_limit')::integer;
+   if overflow_daily_limit not between period.default_capacity+1 and 100 then
+    raise exception '每日补排名额上限无效';
+   end if;
+  end if;
   -- Validate each submitted row, even if the browser was modified.
   if exists(
    select 1 from jsonb_array_elements(p_data->'assignments') a
@@ -345,17 +356,43 @@ begin
    left join public.teachers t on t.id=m.teacher_id
    left join public.meeting_slots s on s.period_id=pid and s.id=(a->>'slot_id')::uuid
    where m.id is null or s.id is null or m.excluded or not t.active
+    or (a ? 'is_overflow' and jsonb_typeof(a->'is_overflow') is distinct from 'boolean')
+    or (a->'is_overflow' = 'true'::jsonb and (
+     overflow_daily_limit is null or (a->>'is_fixed')::boolean or coalesce(s.capacity_override,period.default_capacity)=0
+    ))
     or exists(select 1 from public.leaders l join public.period_leaders pl on pl.leader_id=l.id where pl.period_id=pid and l.teacher_id=t.id)
     or not exists(select 1 from public.teacher_availability av where av.period_id=pid and av.teacher_id=t.id and av.slot_id=s.id)
     or not exists(select 1 from public.leader_availability av join public.leaders l on l.id=av.leader_id where av.period_id=pid and av.slot_id=s.id and l.active)
     or ((a->>'is_fixed')::boolean is distinct from exists(select 1 from public.fixed_assignments f where f.period_id=pid and f.teacher_id=t.id and f.slot_id=s.id))
     or exists(select 1 from public.fixed_assignments f where f.period_id=pid and f.teacher_id=t.id and f.slot_id<>s.id)
   ) then raise exception '排期含无效安排，请重新生成'; end if;
-  if exists(select 1 from jsonb_array_elements(p_data->'assignments') a join public.meeting_slots s on s.id=(a->>'slot_id')::uuid group by s.id,s.capacity_override having count(*)>coalesce(s.capacity_override,period.default_capacity)) then raise exception '排期超过人数上限'; end if;
-  if exists(select 1 from jsonb_array_elements(p_data->'assignments') a group by a->>'teacher_id' having count(*)>1) then raise exception '同一老师只能安排一次'; end if;
+  if exists(
+   select 1 from jsonb_array_elements(p_data->'assignments') a
+   join public.meeting_slots s on s.period_id=pid and s.id=(a->>'slot_id')::uuid
+   where a->'is_overflow' is distinct from 'true'::jsonb
+   group by s.id,s.capacity_override
+   having count(*)>coalesce(s.capacity_override,period.default_capacity)
+  ) then raise exception '排期超过人数上限'; end if;
+  if overflow_daily_limit is not null and exists(
+   select 1 from jsonb_array_elements(p_data->'assignments') a
+   join public.meeting_slots s on s.period_id=pid and s.id=(a->>'slot_id')::uuid
+   group by s.meeting_date
+   having count(*) filter (where a->'is_overflow' is distinct from 'true'::jsonb)>period.default_capacity
+    or count(*)>overflow_daily_limit
+  ) then raise exception '排期超过每日人数上限'; end if;
+  if exists(select 1 from jsonb_array_elements(p_data->'assignments') a group by (a->>'teacher_id')::uuid having count(*)>1) then raise exception '同一老师只能安排一次'; end if;
+  -- Trust the validated assignments, never a client-supplied overflow marker.
+  schedule_issues := case when jsonb_typeof(p_data->'issues')='object' then p_data->'issues' else '{}'::jsonb end;
+  schedule_issues := schedule_issues - 'overflowTeacherIds';
+  if overflow_daily_limit is not null then
+   schedule_issues := jsonb_set(schedule_issues, '{overflowTeacherIds}', (
+    select coalesce(jsonb_agg((a->>'teacher_id')::uuid order by (a->>'teacher_id')::uuid),'[]'::jsonb)
+    from jsonb_array_elements(p_data->'assignments') a where a->'is_overflow'='true'::jsonb
+   ));
+  end if;
   update public.schedule_runs set is_current=false where period_id=pid and is_current;
   insert into public.schedule_runs(period_id,source_revision,algorithm_version,generated_by,issues)
-  values(pid,period.revision,p_data->>'algorithm_version',auth.uid(),coalesce(p_data->'issues','{}'::jsonb)) returning id into rid;
+  values(pid,period.revision,p_data->>'algorithm_version',auth.uid(),schedule_issues) returning id into rid;
   insert into public.meeting_assignments(period_id,run_id,teacher_id,slot_id,is_fixed)
   select pid,rid,(a->>'teacher_id')::uuid,(a->>'slot_id')::uuid,(a->>'is_fixed')::boolean from jsonb_array_elements(p_data->'assignments') a;
   -- Preserve old behavior: all leader-available slots get their available leaders, including zero-teacher slots.
